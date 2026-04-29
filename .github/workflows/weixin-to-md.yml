@@ -1,0 +1,128 @@
+name: Weixin To Markdown
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: WeChat article URL
+        required: true
+        type: string
+      output_dir:
+        description: Directory to save generated Markdown
+        required: true
+        default: articles
+        type: string
+      enable_proxy_fallback:
+        description: Try r.jina.ai and defuddle.md if Playwright fails
+        required: true
+        default: true
+        type: boolean
+      commit_result:
+        description: Commit generated Markdown back to the repository
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  UV_CACHE_DIR: .uv-cache
+  PLAYWRIGHT_BROWSERS_PATH: .playwright-browsers
+  UV_PYTHON_PREFERENCE: only-system
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version-file: ".python-version"
+
+      - name: Cache uv environment
+        id: cache-uv
+        uses: actions/cache@v4
+        with:
+          path: |
+            .uv-cache
+            .venv
+          key: ${{ runner.os }}-uv-${{ hashFiles('uv.lock') }}
+
+      - name: Cache Playwright browsers
+        id: cache-playwright
+        uses: actions/cache@v4
+        with:
+          path: .playwright-browsers
+          key: ${{ runner.os }}-playwright-${{ hashFiles('uv.lock') }}
+
+      - name: Install dependencies with uv
+        run: |
+          uv sync --frozen
+
+      - name: Install Chromium
+        if: steps.cache-playwright.outputs.cache-hit != 'true'
+        run: |
+          uv run --no-sync python -m playwright install --with-deps chromium
+
+      - name: Convert article to Markdown
+        id: convert
+        shell: bash
+        run: |
+          args=()
+          if [ "${{ inputs.enable_proxy_fallback }}" != "true" ]; then
+            args+=(--no-proxy-fallback)
+          fi
+
+          uv run --no-sync python scripts/save_weixin_markdown.py \
+            "${{ inputs.url }}" \
+            --output-dir "${{ inputs.output_dir }}" \
+            "${args[@]}" \
+            --json > result.json
+
+          cat result.json
+
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          payload = json.loads(Path("result.json").read_text(encoding="utf-8"))
+          github_output = Path(__import__("os").environ["GITHUB_OUTPUT"])
+          with github_output.open("a", encoding="utf-8") as handle:
+              handle.write(f"output_path={payload['output_path']}\n")
+              handle.write(f"output_dir={payload['output_dir']}\n")
+              handle.write(f"title={payload['title']}\n")
+              handle.write(f"source={payload['source']}\n")
+          PY
+
+      - name: Upload generated Markdown
+        uses: actions/upload-artifact@v4
+        with:
+          name: weixin-markdown-${{ github.run_number }}
+          path: ${{ steps.convert.outputs.output_dir }}
+          if-no-files-found: error
+
+      - name: Commit generated Markdown
+        if: ${{ inputs.commit_result == true }}
+        shell: bash
+        run: |
+          if git diff --quiet -- "${{ inputs.output_dir }}"; then
+            echo "No repository changes detected."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "${{ inputs.output_dir }}"
+          git commit -m "chore: save weixin markdown for run ${{ github.run_number }}"
+          git push

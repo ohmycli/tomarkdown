@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.uv-cache/
+.playwright-browsers/
+articles/
+dist/
+build/
+tmp/
